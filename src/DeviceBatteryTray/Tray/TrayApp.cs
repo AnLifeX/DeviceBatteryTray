@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -26,6 +27,7 @@ public sealed class TrayApp : ApplicationContext, IAppModel
     private readonly SynchronizationContext _ui;
     private readonly System.Threading.Timer _timer, _updateTimer;
     private readonly EventWaitHandle _exitEvent, _showEvent;
+    private readonly ConcurrentDictionary<string, Task<IReadOnlyList<DeviceReading>>> _inFlight = new();
     private Views.FlyoutWindow? _flyout;
     private bool _demo;
     private DateTime _flyoutClosedAt;
@@ -160,22 +162,38 @@ public sealed class TrayApp : ApplicationContext, IAppModel
                     IReadOnlyList<DeviceReading> readings;
                     try
                     {
-                        var task = Task.Run(() => p.ReadAll());
-                        if (task.Wait(TimeSpan.FromSeconds(10)))
+                        bool reused = _inFlight.TryGetValue(p.Id, out var task) && !task.IsCompleted;
+                        if (!reused)
+                        {
+                            task = Task.Run(() => p.ReadAll());
+                            _inFlight[p.Id] = task;
+                        }
+                        // 上一轮就卡住的设备只短等一下，避免反复开新线程耗尽线程池或每轮白等 10 秒
+                        var wait = reused ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(10);
+                        if (task!.Wait(wait))
+                        {
+                            _inFlight.TryRemove(p.Id, out _);
                             readings = task.Result;
+                        }
                         else
                         {
-                            Log.W($"{p.Id}: 读取超时（超过 10 秒），本轮跳过");
+                            if (!reused) Log.W($"{p.Id}: 读取超时（超过 10 秒），本轮跳过");
                             readings = new[] { new DeviceReading("", BatteryReading.Fail("读取超时")) };
                         }
                     }
                     catch (AggregateException ae)
                     {
+                        _inFlight.TryRemove(p.Id, out _);
                         var e = ae.InnerException ?? ae;
                         readings = new[] { new DeviceReading("", BatteryReading.Fail("读取失败")) };
                         Log.W($"{p.Id} 异常: {e}");
                     }
-                    catch (Exception e) { readings = new[] { new DeviceReading("", BatteryReading.Fail("读取失败")) }; Log.W($"{p.Id} 异常: {e}"); }
+                    catch (Exception e)
+                    {
+                        _inFlight.TryRemove(p.Id, out _);
+                        readings = new[] { new DeviceReading("", BatteryReading.Fail("读取失败")) };
+                        Log.W($"{p.Id} 异常: {e}");
+                    }
                     foreach (var r in readings)
                     {
                         var conn = r.Connection ?? p.Connection;
@@ -437,6 +455,7 @@ public sealed class TrayApp : ApplicationContext, IAppModel
         _widget.Detach();
         _widget.Dispose();
         _app.Visible = false; _app.Dispose();
+        _exitEvent.Dispose();
         _showEvent.Dispose();
         base.ExitThreadCore();
     }
@@ -468,10 +487,13 @@ public sealed class TrayApp : ApplicationContext, IAppModel
     {
         _trimTimer!.Stop();
         if (_main != null || _flyout != null) return;
-        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        GC.WaitForPendingFinalizers();
-        SetProcessWorkingSetSize(System.Diagnostics.Process.GetCurrentProcess().Handle, -1, -1);
+        // 放到后台线程并避免 WaitForPendingFinalizers：万一有设备句柄卡在内核态，不能把 UI 线程（及任务栏）一起锁死
+        Task.Run(() =>
+        {
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+            SetProcessWorkingSetSize(System.Diagnostics.Process.GetCurrentProcess().Handle, -1, -1);
+        });
     }
 
     [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, nint min, nint max);
