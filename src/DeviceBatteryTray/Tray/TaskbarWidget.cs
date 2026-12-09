@@ -69,7 +69,9 @@ public sealed class TaskbarWidget : Form
 
     private bool Attach()
     {
-        if (_rebar != IntPtr.Zero && IsWindow(_rebar) && IsWindow(_taskSw)) return true;
+        if (_rebar != IntPtr.Zero && IsWindow(_rebar) && IsWindow(_taskSw)
+            && IsHandleCreated && IsWindow(Handle) && GetParent(Handle) == _rebar)
+            return true;
 
         _tray = FindWindow("Shell_TrayWnd", null);
         _rebar = FindWindowEx(_tray, IntPtr.Zero, "ReBarWindow32", null);
@@ -77,11 +79,14 @@ public sealed class TaskbarWidget : Form
         if (_tray == IntPtr.Zero || _rebar == IntPtr.Zero || _taskSw == IntPtr.Zero) return false;
 
         GetWindowRect(_rebar, out var rb);
+        if (rb.Bottom - rb.Top <= 0 || rb.Right - rb.Left <= 0) return false;
         if (rb.Bottom - rb.Top > rb.Right - rb.Left) return false; // 竖向任务栏暂不支持
 
         GetWindowRect(_taskSw, out var ts);
         _taskSwOrig = new Rectangle(ts.Left - rb.Left, ts.Top - rb.Top, ts.Right - ts.Left, ts.Bottom - ts.Top);
 
+        // Explorer 崩溃重启时可能连带销毁旧的子窗口句柄，必要时重建句柄
+        if (IsHandleCreated && !IsWindow(Handle)) DestroyHandle();
         if (!IsHandleCreated) CreateHandle();
         SetWindowLong(Handle, GWL_STYLE, unchecked((int)(WS_CHILD | WS_CLIPSIBLINGS)));
         if (SetParent(Handle, _rebar) == IntPtr.Zero && GetParent(Handle) != _rebar) return false;
@@ -93,18 +98,28 @@ public sealed class TaskbarWidget : Form
     /// <summary>Explorer 会在窗口增减时重排任务按钮区，定时把它缩回去。</summary>
     private void EnsureLayout()
     {
-        if (!IsWindow(_rebar) || !IsWindow(_taskSw)) { _rebar = IntPtr.Zero; Update(_items); return; } // Explorer 重启
+        if (!IsWindow(_rebar) || !IsWindow(_taskSw) || !IsHandleCreated || !IsWindow(Handle) || GetParent(Handle) != _rebar)
+        {
+            _rebar = _taskSw = IntPtr.Zero;
+            Update(_items);
+            return; // Explorer 重启或父子关系失效
+        }
         if (_width <= 0) return;
         GetWindowRect(_rebar, out var rb);
         GetWindowRect(_taskSw, out var ts);
         int rebarW = rb.Right - rb.Left;
+        int rebarH = rb.Bottom - rb.Top;
+        if (rebarW <= 0 || rebarH <= 0) return;
         int want = rebarW - _taskSwOrig.Left - _width;
         if (ts.Right - ts.Left != want)
         {
-            _taskSwOrig.Height = rb.Bottom - rb.Top;
-            MoveWindow(_taskSw, _taskSwOrig.Left, 0, Math.Max(0, want), rb.Bottom - rb.Top, true);
+            _taskSwOrig.Height = rebarH;
+            // 跨进程调整任务栏子窗口必须用异步 SetWindowPos，避免与 explorer.exe 互相 SendMessage 死锁
+            SetWindowPos(_taskSw, IntPtr.Zero, _taskSwOrig.Left, 0, Math.Max(0, want), rebarH,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
-        SetWindowPos(Handle, HWND_TOP, rebarW - _width, 0, _width, rb.Bottom - rb.Top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(Handle, HWND_TOP, rebarW - _width, 0, _width, rebarH,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
     }
 
     /// <summary>
@@ -121,7 +136,8 @@ public sealed class TaskbarWidget : Form
         GetWindowRect(taskSw, out var ts);
         if (rb.Bottom - rb.Top > rb.Right - rb.Left) return; // 竖向任务栏没有改过
         int left = ts.Left - rb.Left;
-        MoveWindow(taskSw, left, 0, rb.Right - rb.Left - left, rb.Bottom - rb.Top, true);
+        SetWindowPos(taskSw, IntPtr.Zero, left, 0, Math.Max(0, rb.Right - rb.Left - left), Math.Max(0, rb.Bottom - rb.Top),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 
     public void Detach()
@@ -130,9 +146,11 @@ public sealed class TaskbarWidget : Form
         if (IsWindow(_taskSw) && IsWindow(_rebar))
         {
             GetWindowRect(_rebar, out var rb);
-            MoveWindow(_taskSw, _taskSwOrig.Left, 0, rb.Right - rb.Left - _taskSwOrig.Left, rb.Bottom - rb.Top, true);
+            SetWindowPos(_taskSw, IntPtr.Zero, _taskSwOrig.Left, 0,
+                Math.Max(0, rb.Right - rb.Left - _taskSwOrig.Left), Math.Max(0, rb.Bottom - rb.Top),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
-        if (IsHandleCreated)
+        if (IsHandleCreated && IsWindow(Handle))
         {
             ShowWindow(Handle, SW_HIDE);
             SetParent(Handle, IntPtr.Zero);
@@ -147,9 +165,10 @@ public sealed class TaskbarWidget : Form
     private void Redraw()
     {
         GetWindowRect(_rebar, out var rb);
-        if (_items.Count == 0) { _width = 0; EnsureLayoutHidden(); return; }
+        int h = rb.Bottom - rb.Top;
+        if (_items.Count == 0 || h <= 0) { _width = 0; EnsureLayoutHidden(); return; }
 
-        using var bmp = Render(_items, rb.Bottom - rb.Top, Glyphs.TaskbarForeground());
+        using var bmp = Render(_items, h, Glyphs.TaskbarForeground());
         _width = bmp.Width;
         EnsureLayout();
         Push(bmp);
@@ -229,9 +248,11 @@ public sealed class TaskbarWidget : Form
         if (IsWindow(_taskSw) && IsWindow(_rebar))
         {
             GetWindowRect(_rebar, out var rb);
-            MoveWindow(_taskSw, _taskSwOrig.Left, 0, rb.Right - rb.Left - _taskSwOrig.Left, rb.Bottom - rb.Top, true);
+            SetWindowPos(_taskSw, IntPtr.Zero, _taskSwOrig.Left, 0,
+                Math.Max(0, rb.Right - rb.Left - _taskSwOrig.Left), Math.Max(0, rb.Bottom - rb.Top),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
-        if (IsHandleCreated) ShowWindow(Handle, SW_HIDE);
+        if (IsHandleCreated && IsWindow(Handle)) ShowWindow(Handle, SW_HIDE);
     }
 
     /// <summary>用 UpdateLayeredWindow 推送带透明度的位图（Win8+ 支持分层子窗口）。</summary>
@@ -266,7 +287,7 @@ public sealed class TaskbarWidget : Form
     [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
     const int WS_EX_LAYERED = 0x80000, WS_EX_TOOLWINDOW = 0x80;
     const int SW_HIDE = 0, SW_SHOWNOACTIVATE = 4;
-    const uint SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40;
+    const uint SWP_NOZORDER = 0x04, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40, SWP_ASYNCWINDOWPOS = 0x4000;
     static readonly IntPtr HWND_TOP = IntPtr.Zero;
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
