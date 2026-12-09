@@ -26,7 +26,7 @@ public sealed class TrayApp : ApplicationContext, IAppModel
     private readonly TaskbarWidget _widget = new();
     private readonly SynchronizationContext _ui;
     private readonly System.Threading.Timer _timer, _updateTimer;
-    private readonly EventWaitHandle _exitEvent, _showEvent;
+    private readonly EventWaitHandle _exitEvent, _showEvent, _showAckEvent;
     private readonly ConcurrentDictionary<string, Task<IReadOnlyList<DeviceReading>>> _inFlight = new();
     private Views.FlyoutWindow? _flyout;
     private bool _demo;
@@ -89,8 +89,13 @@ public sealed class TrayApp : ApplicationContext, IAppModel
         // 管理员实例创建的事件要允许普通权限进程打开，所以给 Everyone 设置访问权限。
         _exitEvent = CreateSharedEvent(Program.ExitEventName);
         _showEvent = CreateSharedEvent(Program.ShowEventName);
+        _showAckEvent = CreateSharedEvent(Program.ShowAckEventName);
         ThreadPool.RegisterWaitForSingleObject(_exitEvent, (_, _) => _ui.Post(_ => ExitThread(), null), null, -1, true);
-        ThreadPool.RegisterWaitForSingleObject(_showEvent, (_, _) => _ui.Post(_ => ShowMain(MainPage.Home), null), null, -1, false);
+        ThreadPool.RegisterWaitForSingleObject(_showEvent, (_, _) => _ui.Post(_ =>
+        {
+            _showAckEvent.Set(); // 确认 UI 线程存活并已收到显示请求
+            ShowMain(MainPage.Home);
+        }, null), null, -1, false);
 
         DeviceBatteryTray.AutoStart.Migrate();
 
@@ -457,6 +462,7 @@ public sealed class TrayApp : ApplicationContext, IAppModel
         _app.Visible = false; _app.Dispose();
         _exitEvent.Dispose();
         _showEvent.Dispose();
+        _showAckEvent.Dispose();
         base.ExitThreadCore();
     }
 

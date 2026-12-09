@@ -10,6 +10,7 @@ public static class Program
 {
     public const string ExitEventName = @"Local\DeviceBatteryTray.Exit";
     public const string ShowEventName = @"Local\DeviceBatteryTray.Show";
+    public const string ShowAckEventName = @"Local\DeviceBatteryTray.ShowAck";
     const string MutexName = @"Local\DeviceBatteryTray";
     public const string TaskName = "DeviceBatteryTray";
 
@@ -87,10 +88,16 @@ public static class Program
             catch (ArgumentException) { } // 已经退出
         }
 
+        if (args.Contains("--restart-stale"))
+        {
+            TryKillOtherInstances(out _);
+            TaskbarWidget.RestoreTaskbarLayout();
+        }
+
         bool background = args.Contains(AutoStart.BackgroundArg);
 
         // 已在运行：让它打开主页面（开机自启重复触发时什么都不做）
-        if (SignalRunning(showMain: !background)) return;
+        if (SignalRunning(showMain: !background, args)) return;
 
         // 飞智黑武士要经内核过滤驱动通讯，需要管理员权限。只有「设置里开着 + 装了飞智空间站 + 插着接收器」
         // 时才请求提权，其他情况直接以普通权限运行、不弹 UAC。
@@ -119,18 +126,30 @@ public static class Program
         Application.Run(new TrayApp(CreateProviders(), showMain: !background, demo: DemoData.Available && args.Contains("--demo")));
     }
 
-    /// <summary>已有实例在运行时返回 true；需要的话通知它打开主页面。</summary>
-    static bool SignalRunning(bool showMain)
+    /// <summary>已有实例在运行时返回 true；需要的话通知它打开主页面。若旧实例僵死无响应，尝试自动清理并接管启动。</summary>
+    static bool SignalRunning(bool showMain, string[] args, bool recoverStale = true)
     {
         if (EventWaitHandle.TryOpenExisting(ShowEventName, out var ev))
         {
             using (ev)
             {
-                if (showMain)
+                if (!showMain) return true;
+
+                // 若旧实例支持存活回执，则等待确认；3 秒内无回执视为已僵死
+                if (EventWaitHandle.TryOpenExisting(ShowAckEventName, out var ack))
                 {
-                    AllowSetForegroundWindow(-1); // 允许那个实例把主页面切到前台
-                    ev.Set();
+                    using (ack)
+                    {
+                        ack.Reset();
+                        AllowSetForegroundWindow(-1);
+                        ev.Set();
+                        if (ack.WaitOne(TimeSpan.FromSeconds(3))) return true;
+                    }
+                    return !recoverStale || !TryRecoverStaleInstance(args);
                 }
+
+                AllowSetForegroundWindow(-1); // 允许那个实例把主页面切到前台
+                ev.Set();
             }
             return true;
         }
@@ -140,12 +159,57 @@ public static class Program
         return false;
     }
 
+    /// <summary>尝试结束僵死的旧实例并还原任务栏；返回 true 表示旧实例已清理、当前进程可以继续启动。</summary>
+    static bool TryRecoverStaleInstance(string[] args)
+    {
+        Log.W("检测到已有实例无响应（超过 3 秒未回执），尝试清理旧进程");
+        if (TryKillOtherInstances(out bool accessDenied))
+        {
+            TaskbarWidget.RestoreTaskbarLayout();
+            return true;
+        }
+        if (accessDenied && !FlydigiVader.IsElevated() && !args.Contains("--no-elevate"))
+        {
+            ApplicationConfiguration.Initialize();
+            var r = MessageBox.Show(
+                "检测到后台运行的设备电量监控已无响应，且当前以管理员权限运行。\n\n是否请求管理员权限以结束旧进程并重新启动？",
+                "设备电量", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (r == DialogResult.Yes)
+                TryRelaunchElevated(args.Where(a => a != "--restart-stale").Append("--restart-stale").ToArray());
+        }
+        return false;
+    }
+
+    static bool TryKillOtherInstances(out bool accessDenied)
+    {
+        accessDenied = false;
+        int self = Environment.ProcessId;
+        var name = Path.GetFileNameWithoutExtension(Application.ExecutablePath);
+        var others = System.Diagnostics.Process.GetProcessesByName(name).Where(p => p.Id != self).ToList();
+        if (others.Count == 0) return true;
+
+        bool allExited = true;
+        foreach (var p in others)
+        {
+            try
+            {
+                p.Kill();
+                if (!p.WaitForExit(5000)) allExited = false;
+            }
+            catch (System.ComponentModel.Win32Exception) { accessDenied = true; allExited = false; }
+            catch (UnauthorizedAccessException) { accessDenied = true; allExited = false; }
+            catch (InvalidOperationException) { } // 已退出
+            finally { p.Dispose(); }
+        }
+        return allExited;
+    }
+
     static void SignalWhenReady(TimeSpan timeout)
     {
         var until = DateTime.Now + timeout;
         while (DateTime.Now < until)
         {
-            if (SignalRunning(showMain: true)) return;
+            if (SignalRunning(showMain: true, Array.Empty<string>(), recoverStale: false)) return;
             Thread.Sleep(200);
         }
     }
