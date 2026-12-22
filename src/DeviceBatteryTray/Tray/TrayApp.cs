@@ -11,7 +11,7 @@ namespace DeviceBatteryTray.Tray;
 /// <summary>
 /// 主逻辑：定时轮询各设备，把「在线」的设备显示在任务栏内嵌条上；点击内嵌条弹出面板；
 /// 双击 exe（或另一个实例发来「显示」信号）时打开主页面；定时检查更新。
-/// 只有内嵌条嵌不进任务栏（如竖向任务栏）时，才显示一个程序托盘图标作为入口。
+/// 只有内嵌条看不见（如竖向任务栏、任务栏被 WinDock 之类的软件隐藏）时，才显示一个程序托盘图标作为入口。
 /// </summary>
 public sealed class TrayApp : ApplicationContext, IAppModel
 {
@@ -75,11 +75,13 @@ public sealed class TrayApp : ApplicationContext, IAppModel
         _providers = providers;
         _raw = providers.Select(p => new RawDevice(p.Id, "", p.Kind, p.DisplayName, null, p.Connection)).ToList();
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+        AllowTaskbarCreated();
         _app = new NotifyIcon { Text = "设备电量", Icon = AppIcon.Sized(SystemInformation.SmallIconSize.Width), Visible = false };
         _app.MouseUp += (_, _) => ToggleFlyout();
         _app.BalloonTipClicked += (_, _) => { var a = _balloonClick; _balloonClick = null; OnBalloonDone(); a?.Invoke(); };
         _app.BalloonTipClosed += (_, _) => { _balloonClick = null; OnBalloonDone(); };
         _widget.Clicked += _ => ToggleFlyout();
+        _widget.OnScreenChanged += RefreshWidget; // 任务栏被隐藏 / 恢复时立即切换托盘图标，不等下次轮询
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged; // 任务栏深浅色变化：电量条跟随任务栏颜色
         SystemEvents.SessionEnding += (_, _) => _widget.Detach();      // 注销/关机前还原任务栏
         Application.ApplicationExit += (_, _) => _widget.Detach();
@@ -113,6 +115,17 @@ public sealed class TrayApp : ApplicationContext, IAppModel
         sec.AddAccessRule(new EventWaitHandleAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
             EventWaitHandleRights.Synchronize | EventWaitHandleRights.Modify, AccessControlType.Allow));
         return EventWaitHandleAcl.Create(false, EventResetMode.AutoReset, name, out _, sec);
+    }
+
+    /// <summary>
+    /// Explorer 重启后会广播 TaskbarCreated，NotifyIcon 收到后重新登记图标。本程序以管理员运行时，
+    /// 普通权限进程发来的这条消息会被 UIPI 拦掉，需要放行。NotifyIcon 不公开自己的窗口句柄，
+    /// 用不了 ChangeWindowMessageFilterEx，所以按进程放行；这条消息不带数据，放行没有风险。
+    /// </summary>
+    static void AllowTaskbarCreated()
+    {
+        if (!ChangeWindowMessageFilter(RegisterWindowMessage("TaskbarCreated"), 1 /*MSGFLT_ADD*/))
+            Log.W("放行 TaskbarCreated 失败: " + Marshal.GetLastWin32Error());
     }
 
     private void RaiseChanged() => Changed?.Invoke();
@@ -246,7 +259,7 @@ public sealed class TrayApp : ApplicationContext, IAppModel
         var online = Online();
         bool widgetShown = _widget.Update(online.Select(d => new TaskbarWidget.Item(d.Kind, d.Name, d.Reading!)).ToList());
 
-        // 内嵌条显示不了（竖向任务栏 / 没有在线设备）时，用程序托盘图标兜底，保证随时能打开面板
+        // 内嵌条显示不了（竖向任务栏 / 任务栏被隐藏 / 没有在线设备）时，用程序托盘图标兜底，保证随时能打开面板
         _app.Visible = !widgetShown || _notifying;
         _app.Text = Truncate(online.Count == 0 ? "设备电量：没有在线设备"
             : string.Join("\n", online.Select(d => $"{d.Name} {d.Reading!.Percent}%")));
@@ -504,4 +517,6 @@ public sealed class TrayApp : ApplicationContext, IAppModel
 
     [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, nint min, nint max);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool ChangeWindowMessageFilter(uint msg, uint flag);
 }

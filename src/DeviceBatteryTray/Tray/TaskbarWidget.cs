@@ -14,7 +14,7 @@ public sealed class TaskbarWidget : Form
 {
     public record Item(DeviceKind Kind, string Name, BatteryReading Reading);
 
-    private IntPtr _tray, _rebar, _taskSw;
+    private IntPtr _rebar, _taskSw;
     private Rectangle _taskSwOrig;     // 任务按钮区原始位置（相对 rebar）
     private int _width;
     private List<Item> _items = new();
@@ -22,13 +22,19 @@ public sealed class TaskbarWidget : Form
 
     public event Action<Point>? Clicked;
 
+    /// <summary>内嵌条此刻是否真的看得见。任务栏可能被别的软件（如 WinDock）隐藏：窗口都在，但看不见。</summary>
+    public bool OnScreen { get; private set; }
+
+    /// <summary>两次 Update 之间 OnScreen 自己变了（任务栏被隐藏 / 恢复、Explorer 重启），由每秒一次的检查触发。</summary>
+    public event Action? OnScreenChanged;
+
     public TaskbarWidget()
     {
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         Size = new Size(1, 1);
-        _guard.Tick += (_, _) => EnsureLayout();
+        _guard.Tick += (_, _) => OnGuard();
         MouseUp += (_, e) => Clicked?.Invoke(Cursor.Position);
     }
 
@@ -60,9 +66,21 @@ public sealed class TaskbarWidget : Form
     public bool Update(List<Item> items)
     {
         _items = items;
-        if (!Attach()) { _rebar = _taskSw = IntPtr.Zero; return false; }
+        if (!Attach()) { _rebar = _taskSw = IntPtr.Zero; return OnScreen = false; }
         Redraw();
-        return _width > 0;
+        return OnScreen = IsOnScreen();
+    }
+
+    // 不直接查本窗口：它的显示是异步的（SWP_ASYNCWINDOWPOS），刚挂上时可能还没生效。
+    // IsWindowVisible 会连同上级窗口一起判断，任务栏被隐藏时 rebar 也算不可见。
+    private bool IsOnScreen() => _width > 0 && IsWindowVisible(_rebar);
+
+    private void OnGuard()
+    {
+        bool was = OnScreen;
+        EnsureLayout();
+        OnScreen = IsOnScreen();
+        if (OnScreen != was) OnScreenChanged?.Invoke();
     }
 
     // ---------- 挂接任务栏 ----------
@@ -73,10 +91,7 @@ public sealed class TaskbarWidget : Form
             && IsHandleCreated && IsWindow(Handle) && GetParent(Handle) == _rebar)
             return true;
 
-        _tray = FindWindow("Shell_TrayWnd", null);
-        _rebar = FindWindowEx(_tray, IntPtr.Zero, "ReBarWindow32", null);
-        _taskSw = FindWindowEx(_rebar, IntPtr.Zero, "MSTaskSwWClass", null);
-        if (_tray == IntPtr.Zero || _rebar == IntPtr.Zero || _taskSw == IntPtr.Zero) return false;
+        if (!FindTaskbar(out _rebar, out _taskSw)) return false;
 
         GetWindowRect(_rebar, out var rb);
         if (rb.Bottom - rb.Top <= 0 || rb.Right - rb.Left <= 0) return false;
@@ -93,6 +108,36 @@ public sealed class TaskbarWidget : Form
         ShowWindow(Handle, SW_SHOWNOACTIVATE);
         _guard.Start();
         return true;
+    }
+
+    /// <summary>
+    /// 找 Explorer 的任务栏。不能只用 FindWindow 取第一个 Shell_TrayWnd：
+    /// WinDock 之类的软件会建一个同类名的窗口来接收托盘图标，它可能排在前面。
+    /// </summary>
+    private static bool FindTaskbar(out IntPtr rebar, out IntPtr taskSw)
+    {
+        rebar = taskSw = IntPtr.Zero;
+        for (var tray = IntPtr.Zero; (tray = FindWindowEx(IntPtr.Zero, tray, "Shell_TrayWnd", null)) != IntPtr.Zero;)
+        {
+            var rb = FindWindowEx(tray, IntPtr.Zero, "ReBarWindow32", null);
+            if (rb == IntPtr.Zero) continue; // 父窗口为空时 FindWindowEx 会去找顶层窗口，必须先判断
+            var ts = FindWindowEx(rb, IntPtr.Zero, "MSTaskSwWClass", null);
+            if (ts == IntPtr.Zero || !IsExplorerWindow(tray)) continue;
+            (rebar, taskSw) = (rb, ts);
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsExplorerWindow(IntPtr h)
+    {
+        GetWindowThreadProcessId(h, out uint pid);
+        try
+        {
+            using var p = System.Diagnostics.Process.GetProcessById((int)pid);
+            return string.Equals(p.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException) { return false; } // 进程刚退出
     }
 
     /// <summary>Explorer 会在窗口增减时重排任务按钮区，定时把它缩回去。</summary>
@@ -128,10 +173,7 @@ public sealed class TaskbarWidget : Form
     /// </summary>
     public static void RestoreTaskbarLayout()
     {
-        var tray = FindWindow("Shell_TrayWnd", null);
-        var rebar = FindWindowEx(tray, IntPtr.Zero, "ReBarWindow32", null);
-        var taskSw = FindWindowEx(rebar, IntPtr.Zero, "MSTaskSwWClass", null);
-        if (rebar == IntPtr.Zero || taskSw == IntPtr.Zero) return;
+        if (!FindTaskbar(out var rebar, out var taskSw)) return;
         GetWindowRect(rebar, out var rb);
         GetWindowRect(taskSw, out var ts);
         if (rb.Bottom - rb.Top > rb.Right - rb.Left) return; // 竖向任务栏没有改过
@@ -158,6 +200,7 @@ public sealed class TaskbarWidget : Form
         }
         _rebar = _taskSw = IntPtr.Zero;
         _width = 0;
+        OnScreen = false;
     }
 
     // ---------- 绘制 ----------
@@ -295,7 +338,6 @@ public sealed class TaskbarWidget : Form
     [StructLayout(LayoutKind.Sequential)] struct SIZE { public int cx, cy; }
     [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string? name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string? name);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hgt, bool repaint);
@@ -303,6 +345,8 @@ public sealed class TaskbarWidget : Form
     [DllImport("user32.dll")] static extern IntPtr SetParent(IntPtr child, IntPtr parent);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
